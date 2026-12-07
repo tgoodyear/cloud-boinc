@@ -88,6 +88,10 @@ cleans up. The scripts it calls can be used alone; each prints its flags when ca
    `update_versions` writes, D32 in compatibility.md) and the input file from one with it, that no
    download failed, and that the result was received with a success outcome. `--app-client TAG` picks
    another client's line.
+   The new client's GUI RPC port is the first port from 100 above that client's up that no client
+   of the clients file uses (and not the server's port 80); `--rpc-port N` of `appfetch.sh` sets it
+   instead. A port outside 1-65535 or in use by a listed client stops the script before anything
+   starts. `test-rpc-port.sh` checks this and needs no client or server.
 7. `observe` (`observe.sh`): waits for the long tasks to end, adds new work (an application version
    1.01 signed with the stock code-signing key, and jobs), asks for it and waits until the database shows every result of the new work received (an
    empty task list on a client does not count, and a wait that runs out is reported and fails the

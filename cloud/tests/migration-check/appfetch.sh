@@ -1,9 +1,11 @@
 #!/bin/sh
 # A client that has never had the application downloads it through the URL the stock
 # documents carry. Run after switch.sh, before observe.sh.
-#   appfetch.sh --work DIR --clients FILE --tag TAG --cboinc FILE [--port N] [--wait-seconds N]
+#   appfetch.sh --work DIR --clients FILE --tag TAG --cboinc FILE [--port N] [--rpc-port N]
+#               [--wait-seconds N]
 # A new client of the version and account of TAG's line (data directory DIR/clients/TAGf,
-# GUI RPC port 100 above TAG's) is attached with the account's key. The signed documents
+# GUI RPC port --rpc-port, default the first port from 100 above TAG's that no client of FILE
+# uses) is attached with the account's key. The signed documents
 # are the stock ones: application version 1.00, whose application file the stock
 # `update_versions` put at the top of the download directory, so its URL has no hash
 # directory. One job is made for that version only (observe.sh adds 1.01 later), the client
@@ -14,11 +16,11 @@
 # The new client's log is DIR/results/appfetch.log, without account keys.
 usage() { sed -n '2,/^usage()/p' "$0" | sed '$d' >&2; exit 2; }
 set -eu
-work="" clients="" tag="" cboinc="" port=80 wait_secs=300
+work="" clients="" tag="" cboinc="" port=80 rpc_port="" wait_secs=300
 while [ $# -gt 0 ]; do
     case "$1" in
         --work) work="$2" ;; --clients) clients="$2" ;; --tag) tag="$2" ;;
-        --cboinc) cboinc="$2" ;; --port) port="$2" ;; --wait-seconds) wait_secs="$2" ;;
+        --cboinc) cboinc="$2" ;; --port) port="$2" ;; --rpc-port) rpc_port="$2" ;; --wait-seconds) wait_secs="$2" ;;
         *) usage ;;
     esac
     shift 2
@@ -32,8 +34,12 @@ others="$(awk '!/^#/ && NF {printf "%s ", $1}' "$CLIENTS")"
 load_client "$tag"
 new="${C_TAG}f"
 # The new client's identifiers are kept apart from C_*, which load_client overwrites.
-T_DIR="$WORK/clients/$new" T_PORT=$((C_PORT + 100)) T_BOINC="$C_BOINC" T_CMD="$C_BOINCCMD" T_LIB="$C_LIB"
+T_DIR="$WORK/clients/$new" T_BOINC="$C_BOINC" T_CMD="$C_BOINCCMD" T_LIB="$C_LIB"
 T_USER="$C_USER" T_STATE="$WORK/appfetch-client"
+# Checked before anything starts: a port a listed client uses would not bind, and the attach
+# command would go to that client.
+start="$(awk -v p="$C_PORT" 'BEGIN { print p + 100 }')" # not shell arithmetic: 031605 would be octal
+T_PORT="$(pick_rpc_port "$CLIENTS" "$start" "$rpc_port" "$port")" || die "no GUI RPC port for the new client"
 [ ! -e "$T_DIR" ] && [ ! -e "$T_STATE" ] || die "$T_DIR or $T_STATE exists: a client of an earlier run is left (run.sh --steps down)"
 res="$WORK/results"
 mkdir -p "$res"
