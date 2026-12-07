@@ -47,6 +47,27 @@ load_client() {
     [ "$C_LIB" != - ] || C_LIB=""
     C_DIR="$WORK/clients/$C_TAG"
 }
+# pick_rpc_port FILE START WANT RESERVED: prints a GUI RPC port for a client the clients file
+# FILE does not list. A port of WANT (when not empty) is used or refused; with no WANT the
+# first free port from START up is used. A port is free when it is in 1-65535 and is neither
+# the PORT of a client of FILE nor RESERVED (a port the check's own servers listen on).
+# Prints nothing and returns 1, with the reason on stderr, when there is none.
+pick_rpc_port() {
+    awk -v start="$2" -v want="$3" -v reserved="$4" '
+        function fail(m) { print "pick_rpc_port: " m > "/dev/stderr"; bad = 1; exit 1 }
+        !/^#/ && NF >= 7 { used[$7] = 1 }
+        END {
+            if (bad) exit 1
+            used[reserved] = 1
+            if (want != "") {
+                if (want !~ /^[0-9]+$/ || want + 0 < 1 || want + 0 > 65535) fail("port " want " is not in 1-65535")
+                if (want in used) fail("port " want " is the GUI RPC port of a client of the clients file or a port of the check")
+                print want + 0; exit 0
+            }
+            for (p = start + 0; p <= 65535; p++) if (!(p in used) && p >= 1) { print p; exit 0 }
+            fail("no free port from " start " up to 65535")
+        }' "$1"
+}
 cc() { # boinccmd on the current client
     sh "$HERE/client.sh" --action cmd --dir "$C_DIR" --boinccmd "$C_BOINCCMD" --lib "$C_LIB" -- "$@"
 }

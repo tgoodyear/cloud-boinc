@@ -57,6 +57,8 @@ jobs:
         run: cargo test
       - name: Local router
         run: node --test dev/router/routes.test.mjs
+      - name: Migration check, port choice
+        run: sh tests/migration-check/test-rpc-port.sh
       - name: Build Workers
         run: |
           cargo install worker-build --version 0.8.7 --locked
