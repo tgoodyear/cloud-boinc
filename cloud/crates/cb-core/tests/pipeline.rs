@@ -1419,17 +1419,15 @@ struct Race<'a> {
     inner: &'a SqliteDb,
     world: &'a World,
     wu: i64,
+    /// The start of the statement whose batch the other transition commits in front of.
+    before: &'a str,
     fired: Cell<bool>,
 }
 
 #[async_trait(?Send)]
 impl Db for Race<'_> {
     async fn batch(&self, stmts: Vec<Stmt>) -> DbResult<Vec<Rows>> {
-        if !self.fired.get()
-            && stmts
-                .iter()
-                .any(|s| s.sql.starts_with("UPDATE team SET total_credit"))
-        {
+        if !self.fired.get() && stmts.iter().any(|s| s.sql.starts_with(self.before)) {
             self.fired.set(true);
             self.world.transition(self.wu, 1200);
         }
@@ -1463,6 +1461,7 @@ fn concurrent_transitions_for_one_team_lose_no_average_sample() {
         inner: &w.db,
         world: &w,
         wu: wu_b,
+        before: "UPDATE team SET total_credit",
         fired: Cell::new(false),
     };
     let rep = w.transition_on(&race, wu_a, 1200);
@@ -1497,6 +1496,144 @@ fn concurrent_transitions_for_one_team_lose_no_average_sample() {
         w.scalar("SELECT expavg_time FROM team WHERE id = 7"),
         1200.0
     );
+}
+
+/// Two jobs of one account (`hosts` 1 and 2, or both on host 1) are validated in
+/// two transitions, the second one committing between the first one's read and its
+/// write. The average of `table` must have both samples, as `update_average` gives
+/// them one after the other. (An average computed from the row the first one read
+/// would write the first sample over the second.)
+fn two_transitions_lose_no_sample(table: &str, hosts: [i64; 2]) {
+    use cb_core::avg::{recent_key, update_average, CREDIT_HALF_LIFE};
+    let w = World::new("trivial");
+    w.db.apply(
+        "UPDATE user SET expavg_credit = 2, expavg_time = 500 WHERE id = 1;\
+         UPDATE host SET expavg_credit = 2, expavg_time = 500;",
+    )
+    .unwrap();
+    let wu_a = w.submit("a", 1000, 1, 1);
+    let wu_b = w.submit("b", 1000, 1, 1);
+    let (ra, rb) = (w.results(wu_a).remove(0), w.results(wu_b).remove(0));
+    w.dispatch(&ra, hosts[0], 1100);
+    w.dispatch(&rb, hosts[1], 1100);
+    w.report(&ra, 1200, Some("out"), 0);
+    w.report(&rb, 1200, Some("out"), 0);
+
+    let race = Race {
+        inner: &w.db,
+        world: &w,
+        wu: wu_b,
+        before: if table == "user" {
+            "UPDATE user SET total_credit"
+        } else {
+            "UPDATE host SET total_credit"
+        },
+        fired: Cell::new(false),
+    };
+    let rep = w.transition_on(&race, wu_a, 1200);
+    assert!(race.fired.get());
+    assert_eq!(rep.results_valid, 1);
+    let credit = 2e9 * 100.0 * 200.0 / 86400e9;
+    let same = hosts[0] == hosts[1];
+    let id = if table == "user" { 1 } else { hosts[0] };
+    let samples = if table == "user" || same { 2.0 } else { 1.0 };
+    let get = |col: &str| w.scalar(&format!("SELECT {col} FROM {table} WHERE id = {id}"));
+    assert!((get("total_credit") - samples * credit).abs() < 1e-9);
+    assert_eq!(get("valid_results"), samples);
+    let (mut avg, mut time) = (2.0, 500.0);
+    for _ in 0..samples as usize {
+        update_average(
+            1200.0,
+            1100.0,
+            credit,
+            CREDIT_HALF_LIFE,
+            &mut avg,
+            &mut time,
+        );
+    }
+    let stored = get("expavg_credit");
+    assert!(
+        (stored - avg).abs() < 1e-9 * avg.max(1.0),
+        "{table}: {stored} vs {avg}"
+    );
+    assert_eq!(get("expavg_time"), 1200.0);
+    assert!((get("recent_key") - recent_key(avg, time)).abs() < 1e-9);
+}
+
+#[test]
+fn concurrent_transitions_for_one_user_lose_no_average_sample() {
+    two_transitions_lose_no_sample("user", [1, 2]);
+}
+
+#[test]
+fn concurrent_transitions_for_one_host_lose_no_average_sample() {
+    two_transitions_lose_no_sample("host", [1, 1]);
+}
+
+/// Two grants to one account in one transition (two computers of it, or two
+/// results of one computer) are one statement for the account, whose average is
+/// what `update_average` gives for the two samples in turn.
+#[test]
+fn grants_to_one_row_in_one_statement_are_applied_in_turn() {
+    use cb_core::avg::{recent_key, update_average, CREDIT_HALF_LIFE};
+    let db = SqliteDb::with_schema().unwrap();
+    // (average, time) before; (credit, work start) of the first and the credit of the rest.
+    let starts = [(0.0, 0.0), (4.0, 500.0)];
+    let firsts = [(5.0, 900.0), (0.0, 900.0)];
+    let mut id = 0;
+    for (avg0, time0) in starts {
+        for (first, start) in firsts {
+            for rest in [vec![], vec![3.0], vec![0.0, 2.5, 4.0]] {
+                id += 1;
+                block_on(db.run(stmt!(
+                    "INSERT INTO user (id, create_time, email_addr, name, authenticator, expavg_credit, expavg_time) \
+                     VALUES (?, 0, ?, 'x', ?, ?, ?)",
+                    id,
+                    format!("u{id}@example.com"),
+                    format!("a{id}"),
+                    avg0,
+                    time0
+                )))
+                .unwrap();
+                let now = 1000.0;
+                let (mut avg, mut time) = (avg0, time0);
+                let mut total = 0.0;
+                for c in std::iter::once(first).chain(rest.iter().copied()) {
+                    update_average(now, start, c, CREDIT_HALF_LIFE, &mut avg, &mut time);
+                    total += c;
+                }
+                let extra: f64 = rest.iter().sum();
+                block_on(db.run(cb_core::avg::grant_statement(
+                    "user",
+                    id,
+                    "total_credit = total_credit + ?",
+                    vec![total.into()],
+                    now,
+                    start,
+                    first,
+                    extra,
+                )))
+                .unwrap();
+                let row = block_on(db.run(stmt!(
+                    "SELECT total_credit, expavg_credit, expavg_time, recent_key FROM user WHERE id = ?",
+                    id
+                )))
+                .unwrap()
+                .rows
+                .remove(0);
+                let f = |k: &str| row[k].as_f64().unwrap();
+                let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+                assert!(close(f("total_credit"), total), "{id}");
+                assert!(
+                    close(f("expavg_credit"), avg),
+                    "{id}: {} vs {avg}",
+                    f("expavg_credit")
+                );
+                assert_eq!(f("expavg_time"), time, "{id}");
+                assert!(close(f("recent_key"), recent_key(avg, time)), "{id}");
+            }
+        }
+    }
 }
 
 #[test]

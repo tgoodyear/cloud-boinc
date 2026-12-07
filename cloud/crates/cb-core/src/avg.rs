@@ -109,6 +109,79 @@ pub fn recent_key(avg: f64, avg_time: f64) -> f64 {
     }
 }
 
+/// The statement that credits an account, a computer or a team
+/// (`grant_credit` in `sched/credit.cpp`): the columns of `set` (with the
+/// values `head` binds, in order) are written, and the recent average is
+/// brought up to date by `update_average`, computed in the statement from the
+/// stored row, not in the caller from a copy read earlier. Two transitions that
+/// credit one row at the same time each see the other's sample, so neither is
+/// lost; `recent_key` follows. `table` is `user`, `host` or `team`. `now` is the
+/// time of the grant and `sent_time` the start of the work, which only a row
+/// with no average yet uses. `extra` is the credit of further grants to the same
+/// row in the same transition: they happen at the same `now`, where
+/// `update_average` adds `ln 2 * work * 86400 / half life` (the second branch), so
+/// they are added to the first one's result in the same statement. It needs
+/// `UPDATE ... FROM` and the math functions `exp` and `ln`, which D1's SQLite has.
+#[allow(clippy::too_many_arguments)]
+pub fn grant_statement(
+    table: &str,
+    id: i64,
+    set: &str,
+    head: Vec<cb_db::Value>,
+    now: f64,
+    sent_time: f64,
+    credit: f64,
+    extra: f64,
+) -> cb_db::Stmt {
+    use std::f64::consts::LN_2;
+    let hl = CREDIT_HALF_LIFE;
+    let mut params: Vec<cb_db::Value> = Vec::new();
+    let mut p = |v: f64| params.push(v.into());
+    // The average the row has after the sample, from `t`, the stored row.
+    let weight = format!("exp(-max(? - t.expavg_time, 0.0) * {LN_2:e} / {hl:e})");
+    let mut avg = String::from("CASE WHEN t.expavg_time != 0 THEN t.expavg_credit * ");
+    avg.push_str(&weight);
+    p(now);
+    avg.push_str(" + CASE WHEN (1.0 - ");
+    avg.push_str(&weight);
+    p(now);
+    avg.push_str(") > 1e-6 THEN (1.0 - ");
+    avg.push_str(&weight);
+    p(now);
+    avg.push_str(") * (? / (max(? - t.expavg_time, 0.0) / 86400.0)) ELSE ");
+    p(credit);
+    p(now);
+    avg.push_str(&format!("{:e} * ? END ", LN_2 * 86400.0 / hl));
+    p(credit);
+    avg.push_str("WHEN ? != 0 THEN CASE WHEN ? - ? > 0 THEN ? / ((? - ?) / 86400.0) ELSE 0.0 END ");
+    p(credit);
+    p(now);
+    p(sent_time);
+    p(credit);
+    p(now);
+    p(sent_time);
+    avg.push_str("ELSE t.expavg_credit END");
+    if extra != 0.0 {
+        avg.push_str(&format!(" + {:e} * ?", LN_2 * 86400.0 / hl));
+        p(extra);
+    }
+    let mut all = head;
+    all.push(now.into());
+    all.push(now.into());
+    all.extend(params);
+    all.push(id.into());
+    all.push(id.into());
+    cb_db::Stmt {
+        sql: format!(
+            "UPDATE {table} SET {set}, expavg_credit = c.avg, expavg_time = ?, \
+             recent_key = CASE WHEN c.avg > 0 THEN ln(c.avg) + ? * {:e} ELSE {NO_KEY:e} END \
+             FROM (SELECT {avg} AS avg FROM {table} t WHERE t.id = ?) AS c WHERE {table}.id = ?",
+            LN_2 / hl
+        ),
+        params: all,
+    }
+}
+
 /// Average in which each value is weighted by the sum of the others, which
 /// reduces the weight of large outliers (`low_average` in `sched/credit.cpp`).
 pub fn low_average(v: &[f64]) -> f64 {
