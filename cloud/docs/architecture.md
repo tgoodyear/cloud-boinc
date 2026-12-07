@@ -2328,14 +2328,20 @@ transition's batch now joins `team` on `user.teamid`, which costs no statement a
 account with no team, and each team credited gets one `UPDATE team SET total_credit = total_credit + ?,
 expavg_credit = c.avg, expavg_time = ?, recent_key = ? FROM (...) AS c` in the batch that writes the host and user,
 guarded by the workunit's commit token like the others. The statement computes the average itself from the
-stored row (`team_grant_statement` in `teams.rs`: `update_average` and `recent_key` in SQL, with `exp` and
-`ln` and `UPDATE ... FROM`, which D1's SQLite has; a test compares it with `avg.rs`), not the caller from a
-copy read earlier, so two transitions that credit members of one team at the same time lose no sample of the
-average. The commit token guards one workunit only, so an average written from a copy would let one transition
-overwrite the other's sample, and the average of an account and of a computer (`host_statements`) still is
-written that way: this is stricter than upstream, whose `grant_credit` reads the team, runs `update_average` in
-the validator and writes the result back, a read-modify-write that two validators of different applications can
-interleave. There is one statement for each grant, so two members' results validated in one transition make two. The whole transition of a quorum-1 job
+stored row (`grant_statement` in `avg.rs`, used by `team_grant_statement` in `teams.rs`: `update_average` and
+`recent_key` in SQL, with `exp` and `ln` and `UPDATE ... FROM`, which D1's SQLite has; a test compares it with
+`avg.rs`), not the caller from a copy read earlier, so two transitions that credit members of one team at the
+same time lose no sample of the average. The commit token guards one workunit only, so an average written from a
+copy would let one transition overwrite the other's sample. The average of an account and of a computer is
+written the same way, one statement for each (`host_statements`); several grants to one of them in one
+transition are one statement, whose `extra` credit is added at the same `now`, where `update_average` takes
+its small-step branch. This is stricter than upstream, whose `grant_credit` (`sched/credit.cpp`) reads the row, runs
+`update_average` in the validator and writes the result back, a read-modify-write that two validators can
+interleave. A computer's `avg_turnaround` is still written from the value read. Tests:
+`concurrent_transitions_for_one_user_lose_no_average_sample`,
+`concurrent_transitions_for_one_host_lose_no_average_sample` and
+`grants_to_one_row_in_one_statement_are_applied_in_turn` in `cloud/crates/cb-core/tests/pipeline.rs`.
+There is one team statement for each grant, so two members' results validated in one transition make two. The whole transition of a quorum-1 job
 that earns credit sends 11 statements for an account with no team (reads and writes, in the test's fixture) and 12 for one with a team, in the same
 round trips. A grant
 costs the statements it did, and for an account with a team one more, which writes the team row and its

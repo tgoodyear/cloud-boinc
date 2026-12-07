@@ -27,7 +27,7 @@ use cb_proto::web_rpc::err::EXIT_ABORTED_VIA_GUI;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::avg::{low_average, update_average, AVG_CPU_FPOPS, COBBLESTONE_SCALE, CREDIT_HALF_LIFE};
+use crate::avg::{low_average, AVG_CPU_FPOPS, COBBLESTONE_SCALE};
 use crate::model::{
     generalized_app_version_id, App, HostAppVersion, JobResult, Workunit, RESULT_COLS_LIGHT,
 };
@@ -1187,8 +1187,6 @@ async fn fingerprints(st: &State, app: &App, ctx: &Ctx<'_>) -> Checked {
 #[serde(default)]
 struct CreditRow {
     id: i64,
-    expavg_credit: f64,
-    expavg_time: f64,
     avg_turnaround: f64,
     /// An account's team (0 for none) and, from the join in the same read,
     /// whether the team exists: `team_id` is null when the account has no team
@@ -1220,11 +1218,11 @@ fn guarded(mut s: Stmt, wu_id: i64, token: i64) -> Stmt {
 
 /// Turns the host events of a transition into guarded statements.
 ///
-/// Counters are written relative to the stored value. The averages are
-/// written as computed from the values read here; two transitions crediting
-/// one host (or one account) at the same instant can lose one sample of an
-/// average, never credit. A team's is computed in its statement from the stored
-/// row and loses none.
+/// Counters are written relative to the stored value. The recent averages of an
+/// account, a computer and a team are computed in the statement from the stored
+/// row (`grant_statement` in `avg.rs`), so two transitions crediting one of them
+/// at the same time lose no sample. A computer's `avg_turnaround` is still
+/// written from the value read here.
 async fn host_statements(st: &State, ctx: &Ctx<'_>, token: i64) -> CoreResult<Vec<Stmt>> {
     if st.events.is_empty() {
         return Ok(Vec::new());
@@ -1262,14 +1260,14 @@ async fn host_statements(st: &State, ctx: &Ctx<'_>, token: i64) -> CoreResult<Ve
     let mut reads = Vec::new();
     if !host_ids.is_empty() {
         reads.push(Stmt::new(format!(
-            "SELECT id, expavg_credit, expavg_time, avg_turnaround FROM host WHERE id IN ({})",
+            "SELECT id, avg_turnaround FROM host WHERE id IN ({})",
             id_list(&host_ids)
         )));
         // The team's average comes in the same statement: a join on `teamid`,
         // which finds nothing for an account with no team (`teamid` 0), so a
         // grant to an account without a team reads and writes nothing more.
         reads.push(Stmt::new(format!(
-            "SELECT u.id, u.expavg_credit, u.expavg_time, u.teamid, t.id AS team_id \
+            "SELECT u.id, u.teamid, t.id AS team_id \
              FROM user u LEFT JOIN team t ON t.id = u.teamid WHERE u.id IN ({})",
             id_list(&user_ids)
         )));
@@ -1318,17 +1316,14 @@ async fn host_statements(st: &State, ctx: &Ctx<'_>, token: i64) -> CoreResult<Ve
     }
 
     // Credit for the teams of the accounts credited: `(team, credit, sent time)`
-    // for each grant. The team's average is not worked out here from a row read
-    // earlier: the statement does it from the stored row (`team_grant_statement`),
-    // so concurrent transitions for members of one team lose no sample. The
-    // account's and the computer's averages below are still written from the
-    // values read here.
+    // for each grant. No average is worked out here from a row read earlier: the
+    // statements do it from the stored row (`grant_statement` in `avg.rs`), so
+    // concurrent transitions for one account, computer or team lose no sample.
     let mut team_grants: Vec<(i64, f64, f64)> = Vec::new();
-    let mut host_credit: BTreeMap<i64, f64> = BTreeMap::new();
-    let mut user_credit: BTreeMap<i64, f64> = BTreeMap::new();
-    // Valid tasks, for the leaderboards' "jobs completed".
-    let mut host_valid: BTreeMap<i64, i64> = BTreeMap::new();
-    let mut user_valid: BTreeMap<i64, i64> = BTreeMap::new();
+    // The grants to each computer and account, `(credit, sent time)` in order.
+    // Their count is the valid tasks, for the leaderboards' "jobs completed".
+    let mut host_grants: BTreeMap<i64, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut user_grants: BTreeMap<i64, Vec<(f64, f64)>> = BTreeMap::new();
     for e in &st.events {
         match e {
             HostEvent::Timeout {
@@ -1380,28 +1375,16 @@ async fn host_statements(st: &State, ctx: &Ctx<'_>, token: i64) -> CoreResult<Ve
                     } else {
                         0.7 * h.avg_turnaround + 0.3 * turnaround
                     };
-                    update_average(
-                        now,
-                        *sent_time,
-                        *credit,
-                        CREDIT_HALF_LIFE,
-                        &mut h.expavg_credit,
-                        &mut h.expavg_time,
-                    );
-                    *host_credit.entry(*host_id).or_default() += credit;
-                    *host_valid.entry(*host_id).or_default() += 1;
+                    host_grants
+                        .entry(*host_id)
+                        .or_default()
+                        .push((*credit, *sent_time));
                 }
-                if let Some(u) = users.get_mut(user_id) {
-                    update_average(
-                        now,
-                        *sent_time,
-                        *credit,
-                        CREDIT_HALF_LIFE,
-                        &mut u.expavg_credit,
-                        &mut u.expavg_time,
-                    );
-                    *user_credit.entry(*user_id).or_default() += credit;
-                    *user_valid.entry(*user_id).or_default() += 1;
+                if let Some(u) = users.get(user_id) {
+                    user_grants
+                        .entry(*user_id)
+                        .or_default()
+                        .push((*credit, *sent_time));
                     if let Some(team_id) = u.team_id.filter(|_| u.teamid > 0) {
                         team_grants.push((team_id, *credit, *sent_time));
                     }
@@ -1426,36 +1409,48 @@ async fn host_statements(st: &State, ctx: &Ctx<'_>, token: i64) -> CoreResult<Ve
     }
 
     let mut out = Vec::new();
-    for (id, credit) in &host_credit {
-        let h = &hosts[id];
+    // One statement for each computer and each account, whatever the number of
+    // grants: the first grant's credit and start time make the average's step, and
+    // the credit of the others is added to it (`extra`).
+    let split = |grants: &[(f64, f64)]| {
+        let total: f64 = grants.iter().map(|g| g.0).sum();
+        let extra: f64 = grants[1..].iter().map(|g| g.0).sum();
+        (total, grants[0], extra)
+    };
+    for (id, grants) in &host_grants {
+        let (total, (credit, sent_time), extra) = split(grants);
         out.push(guarded(
-            stmt!(
-                "UPDATE host SET total_credit = total_credit + ?, expavg_credit = ?, expavg_time = ?, \
-                 avg_turnaround = ?, valid_results = valid_results + ?, recent_key = ? WHERE id = ?",
-                *credit,
-                h.expavg_credit,
-                h.expavg_time,
-                h.avg_turnaround,
-                host_valid.get(id).copied().unwrap_or(0),
-                crate::avg::recent_key(h.expavg_credit, h.expavg_time),
-                *id
+            crate::avg::grant_statement(
+                "host",
+                *id,
+                "total_credit = total_credit + ?, avg_turnaround = ?, \
+                 valid_results = valid_results + ?",
+                vec![
+                    total.into(),
+                    hosts[id].avg_turnaround.into(),
+                    (grants.len() as i64).into(),
+                ],
+                now,
+                sent_time,
+                credit,
+                extra,
             ),
             wu_id,
             token,
         ));
     }
-    for (id, credit) in &user_credit {
-        let u = &users[id];
+    for (id, grants) in &user_grants {
+        let (total, (credit, sent_time), extra) = split(grants);
         out.push(guarded(
-            stmt!(
-                "UPDATE user SET total_credit = total_credit + ?, expavg_credit = ?, expavg_time = ?, \
-                 valid_results = valid_results + ?, recent_key = ? WHERE id = ?",
-                *credit,
-                u.expavg_credit,
-                u.expavg_time,
-                user_valid.get(id).copied().unwrap_or(0),
-                crate::avg::recent_key(u.expavg_credit, u.expavg_time),
-                *id
+            crate::avg::grant_statement(
+                "user",
+                *id,
+                "total_credit = total_credit + ?, valid_results = valid_results + ?",
+                vec![total.into(), (grants.len() as i64).into()],
+                now,
+                sent_time,
+                credit,
+                extra,
             ),
             wu_id,
             token,
