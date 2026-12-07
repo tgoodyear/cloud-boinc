@@ -55,13 +55,13 @@ load_client() {
 pick_rpc_port() {
     awk -v start="$2" -v want="$3" -v reserved="$4" '
         function fail(m) { print "pick_rpc_port: " m > "/dev/stderr"; bad = 1; exit 1 }
-        !/^#/ && NF >= 7 { used[$7] = 1 }
+        !/^#/ && NF >= 7 && $7 ~ /^[0-9]+$/ { used[$7 + 0] = 1 }
         END {
             if (bad) exit 1
-            used[reserved] = 1
+            if (reserved ~ /^[0-9]+$/) used[reserved + 0] = 1
             if (want != "") {
                 if (want !~ /^[0-9]+$/ || want + 0 < 1 || want + 0 > 65535) fail("port " want " is not in 1-65535")
-                if (want in used) fail("port " want " is the GUI RPC port of a client of the clients file or a port of the check")
+                if ((want + 0) in used) fail("port " want " is the GUI RPC port of a client of the clients file or a port of the check")
                 print want + 0; exit 0
             }
             for (p = start + 0; p <= 65535; p++) if (!(p in used) && p >= 1) { print p; exit 0 }

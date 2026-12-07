@@ -51,6 +51,13 @@ expect "port 0 is refused" "" pick_rpc_port "$WORK/apart" 31705 0 80
 expect "port 65536 is refused" "" pick_rpc_port "$WORK/apart" 31705 65536 80
 expect "a port that is not a number is refused" "" pick_rpc_port "$WORK/apart" 31705 abc 80
 
+# A port spelled with leading zeros is the same port.
+printf 'a 8.0.4 1 /b /c - 031605 copied\n' > "$WORK/zero"
+expect "a listed port with leading zeros is still taken" 31606 pick_rpc_port "$WORK/zero" 31605 "" 80
+expect "a requested port with leading zeros is the listed port" "" pick_rpc_port "$WORK/apart" 31705 031605 80
+expect "a requested port 080 is the server's" "" pick_rpc_port "$WORK/apart" 31705 080 80
+expect "a server port spelled 080 is reserved" 81 pick_rpc_port "$WORK/empty" 80 "" 080
+
 # appfetch.sh refuses a listed client's port before it starts or changes anything.
 mkdir "$WORK/w"
 out="$(sh "$HERE/appfetch.sh" --work "$WORK/w" --clients "$WORK/apart" --tag a --cboinc /bin/true \
