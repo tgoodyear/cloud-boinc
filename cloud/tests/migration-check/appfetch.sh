@@ -38,7 +38,8 @@ T_DIR="$WORK/clients/$new" T_BOINC="$C_BOINC" T_CMD="$C_BOINCCMD" T_LIB="$C_LIB"
 T_USER="$C_USER" T_STATE="$WORK/appfetch-client"
 # Checked before anything starts: a port a listed client uses would not bind, and the attach
 # command would go to that client.
-T_PORT="$(pick_rpc_port "$CLIENTS" $((C_PORT + 100)) "$rpc_port" "$port")" || die "no GUI RPC port for the new client"
+start="$(awk -v p="$C_PORT" 'BEGIN { print p + 100 }')" # not shell arithmetic: 031605 would be octal
+T_PORT="$(pick_rpc_port "$CLIENTS" "$start" "$rpc_port" "$port")" || die "no GUI RPC port for the new client"
 [ ! -e "$T_DIR" ] && [ ! -e "$T_STATE" ] || die "$T_DIR or $T_STATE exists: a client of an earlier run is left (run.sh --steps down)"
 res="$WORK/results"
 mkdir -p "$res"

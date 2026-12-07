@@ -66,5 +66,13 @@ if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q "GUI RPC port of a client" &&
     [ ! -e "$WORK/w/clients" ]; then ok "appfetch.sh refuses a listed client's port and starts nothing"
 else bad "appfetch.sh with a listed client's port: status $rc, output: $out"; fi
 
+# A listed port with leading zeros, as the default start is made from it.
+printf 'a 8.0.4 1 /b /c - 09876 copied\nb 8.2.8 2 /b /c - 31705 copied\n' > "$WORK/zero2"
+out="$(sh "$HERE/appfetch.sh" --work "$WORK/w" --clients "$WORK/zero2" --tag a --cboinc /bin/true \
+    --rpc-port 31705 2>&1)"; rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q "GUI RPC port of a client" && ! printf '%s' "$out" | grep -qi "arithmetic\|syntax"; then
+    ok "appfetch.sh reads a client port with leading zeros as a decimal number"
+else bad "appfetch.sh with a leading-zero client port: status $rc, output: $out"; fi
+
 [ "$fails" -eq 0 ] || { echo "$fails check(s) failed" >&2; exit 1; }
 echo "all checks passed"
